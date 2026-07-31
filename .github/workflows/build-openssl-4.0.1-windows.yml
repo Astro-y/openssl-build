@@ -1,0 +1,283 @@
+name: Build OpenSSL 4.0.1 for Windows x64
+
+"on":
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "同时发布到当前仓库的 Releases"
+        required: true
+        default: false
+        type: boolean
+
+# 默认只读；只有 release 任务会单独申请写权限
+permissions:
+  contents: read
+
+concurrency:
+  group: openssl-4.0.1-windows-x64
+  cancel-in-progress: false
+
+env:
+  OPENSSL_VERSION: "4.0.1"
+  OPENSSL_TAG: "openssl-4.0.1"
+  VC_VARS: 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
+
+jobs:
+  build:
+    name: ${{ matrix.display_name }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 推荐日常直接使用：包含 openssl.exe、DLL、头文件和导入库
+          - kind: shared
+            display_name: Windows x64 shared portable
+            configure_options: shared enable-static-vcruntime
+            package_name: OpenSSL-4.0.1-Windows-x64-shared-portable
+
+          # 主要供 C/C++ 开发者静态链接：不生成 OpenSSL DLL
+          - kind: static
+            display_name: Windows x64 static
+            configure_options: no-shared enable-static-vcruntime
+            package_name: OpenSSL-4.0.1-Windows-x64-static
+
+    steps:
+      - name: Checkout official OpenSSL source
+        uses: actions/checkout@v6
+        with:
+          repository: openssl/openssl
+          ref: openssl-4.0.1
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install NASM
+        shell: pwsh
+        run: |
+          choco install nasm --yes --no-progress
+          "C:\Program Files\NASM" |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify build tools
+        shell: cmd
+        run: |
+          call "%VC_VARS%"
+          echo ==== Perl ====
+          perl -v
+          echo ==== NASM ====
+          nasm -v
+          echo ==== MSVC ====
+          cl
+          echo ==== NMake ====
+          nmake /?
+
+      - name: Show source revision
+        shell: pwsh
+        run: |
+          git -C source rev-parse HEAD
+          git -C source describe --tags --always
+
+      # 使用源码外构建，避免生成文件污染 source 目录
+      - name: Configure
+        shell: cmd
+        run: |
+          call "%VC_VARS%"
+          mkdir "_build\${{ matrix.kind }}"
+          cd /d "_build\${{ matrix.kind }}"
+
+          perl "..\..\source\Configure" ^
+            VC-WIN64A ^
+            ${{ matrix.configure_options }} ^
+            no-makedepend ^
+            --release ^
+            --libdir=lib ^
+            --prefix="%GITHUB_WORKSPACE%\install\${{ matrix.kind }}" ^
+            --openssldir="%GITHUB_WORKSPACE%\install\${{ matrix.kind }}\ssl"
+
+          perl configdata.pm --dump
+
+      - name: Build
+        working-directory: _build/${{ matrix.kind }}
+        shell: cmd
+        run: |
+          call "%VC_VARS%"
+          nmake /S
+
+      - name: Test
+        working-directory: _build/${{ matrix.kind }}
+        shell: cmd
+        run: |
+          call "%VC_VARS%"
+          nmake test VERBOSE_FAILURE=yes TESTS=-test_fuzz* HARNESS_JOBS=4
+
+      # install_sw 避免打包体积很大的 HTML 文档；
+      # install_ssldirs 创建 ssl/certs、ssl/private 等运行目录
+      - name: Install
+        working-directory: _build/${{ matrix.kind }}
+        shell: cmd
+        run: |
+          call "%VC_VARS%"
+          nmake install_sw install_ssldirs
+
+      - name: Verify installed package
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:GITHUB_WORKSPACE "install\${{ matrix.kind }}"
+          $opensslExe = Join-Path $installDir "bin\openssl.exe"
+          $opensslConf = Join-Path $installDir "ssl\openssl.cnf"
+          $modulesDir = Join-Path $installDir "lib\ossl-modules"
+
+          if (-not (Test-Path $opensslExe)) {
+            throw "openssl.exe was not installed: $opensslExe"
+          }
+
+          $env:OPENSSL_CONF = $opensslConf
+          $env:OPENSSL_MODULES = $modulesDir
+
+          & $opensslExe version -a
+          if ($LASTEXITCODE -ne 0) {
+            throw "openssl version verification failed"
+          }
+
+          & $opensslExe list -providers -verbose
+          if ($LASTEXITCODE -ne 0) {
+            throw "OpenSSL provider verification failed"
+          }
+
+          $testFile = Join-Path $env:RUNNER_TEMP "openssl-test.txt"
+          "OpenSSL $env:OPENSSL_VERSION GitHub Actions verification" |
+            Set-Content -Path $testFile -Encoding utf8
+
+          & $opensslExe dgst -sha256 $testFile
+          if ($LASTEXITCODE -ne 0) {
+            throw "OpenSSL SHA-256 verification failed"
+          }
+
+      - name: Add package metadata
+        shell: pwsh
+        run: |
+          $installDir = Join-Path $env:GITHUB_WORKSPACE "install\${{ matrix.kind }}"
+          $sourceCommit = (git -C source rev-parse HEAD).Trim()
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          Copy-Item "source\LICENSE.txt" "$installDir\LICENSE.txt" -Force
+
+          @"
+          OpenSSL version: 4.0.1
+          Upstream tag: openssl-4.0.1
+          Upstream commit: $sourceCommit
+          Platform: Windows x64
+          Compiler: Microsoft Visual C++ 2022
+          Build type: Release
+          Linkage: ${{ matrix.kind }}
+          VC runtime: statically linked
+          Configure target: VC-WIN64A
+          Configure options: ${{ matrix.configure_options }} no-makedepend --release
+          Built by: GitHub Actions
+          Built at UTC: $builtAt
+
+          This is an unofficial build created from the official OpenSSL source.
+          It is not an official binary distribution from the OpenSSL project.
+          "@ | Set-Content "$installDir\BUILD-INFO.txt" -Encoding utf8
+
+      - name: Package ZIP and SHA-256
+        shell: pwsh
+        run: |
+          $packageName = "${{ matrix.package_name }}"
+          $installDir = Join-Path $env:GITHUB_WORKSPACE "install\${{ matrix.kind }}"
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $packageRoot = Join-Path $distDir $packageName
+          $zipPath = Join-Path $distDir "$packageName.zip"
+          $checksumPath = "$zipPath.sha256"
+
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Copy-Item $installDir $packageRoot -Recurse -Force
+
+          Compress-Archive `
+            -Path $packageRoot `
+            -DestinationPath $zipPath `
+            -CompressionLevel Optimal `
+            -Force
+
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $packageName.zip" |
+            Set-Content -Path $checksumPath -Encoding ascii
+
+          Write-Host "Package: $zipPath"
+          Write-Host "SHA256: $hash"
+          Get-ChildItem $distDir -Recurse |
+            Select-Object FullName, Length
+
+      # ZIP 本身已压缩，因此关闭 Artifact 的二次压缩
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.package_name }}
+          path: |
+            dist/${{ matrix.package_name }}.zip
+            dist/${{ matrix.package_name }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: OpenSSL-4.0.1-Windows-x64-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Show release files
+        run: |
+          find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
+
+      - name: Create or update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: openssl-4.0.1-windows-x64
+        run: |
+          set -euo pipefail
+
+          cat > release-notes.md <<'EOF'
+          Unofficial Windows x64 builds compiled from the official OpenSSL 4.0.1 tag.
+
+          Included packages:
+          - shared-portable: openssl.exe, OpenSSL DLLs, headers and import libraries
+          - static: static OpenSSL libraries and development files
+
+          Both builds:
+          - use Microsoft Visual C++ 2022
+          - use NASM optimizations
+          - are Release builds
+          - statically link the Microsoft VC runtime
+          - pass the OpenSSL test suite before packaging
+          - include a SHA-256 checksum and BUILD-INFO.txt
+
+          These files are not official OpenSSL binary distributions.
+          EOF
+
+          if gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "OpenSSL 4.0.1 Windows x64" \
+              --notes-file release-notes.md
+          fi
