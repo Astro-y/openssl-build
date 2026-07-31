@@ -34,9 +34,10 @@ jobs:
         include:
           # 推荐日常直接使用：包含 openssl.exe、DLL、头文件和导入库
           - kind: shared
-            display_name: Windows x64 shared portable
-            configure_options: shared enable-static-vcruntime
-            package_name: OpenSSL-4.0.1-Windows-x64-shared-portable
+            display_name: Windows x64 shared
+            configure_options: shared
+            vc_runtime: dynamic
+            package_name: OpenSSL-4.0.1-Windows-x64-shared
 
           # 主要供 C/C++ 开发者静态链接：不生成 OpenSSL DLL
           - kind: static
